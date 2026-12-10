@@ -1,0 +1,362 @@
+CREATE DATABASE IF NOT EXISTS online_store;
+USE online_store;
+
+-- 1. Customers and addresses
+CREATE TABLE customers (
+    customer_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    first_name VARCHAR(80) NOT NULL,
+    last_name VARCHAR(80) NOT NULL,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    phone VARCHAR(30),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    account_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    CHECK (account_status IN ('ACTIVE', 'SUSPENDED', 'CLOSED'))
+);
+
+CREATE TABLE customer_addresses (
+    address_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    customer_id BIGINT UNSIGNED NOT NULL,
+    address_type VARCHAR(20) NOT NULL DEFAULT 'SHIPPING',
+    street VARCHAR(200) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    state_region VARCHAR(100),
+    postal_code VARCHAR(20),
+    country VARCHAR(100) NOT NULL,
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    FOREIGN KEY (customer_id) REFERENCES customers(customer_id),
+    CHECK (address_type IN ('SHIPPING', 'BILLING'))
+);
+
+-- 2. Store staff, categories, suppliers, and products
+CREATE TABLE employees (
+    employee_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    first_name VARCHAR(80) NOT NULL,
+    last_name VARCHAR(80) NOT NULL,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    job_title VARCHAR(100) NOT NULL,
+    hired_at DATE NOT NULL,
+    employee_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    CHECK (employee_status IN ('ACTIVE', 'INACTIVE'))
+);
+
+CREATE TABLE categories (
+    category_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    category_name VARCHAR(100) NOT NULL UNIQUE,
+    parent_category_id BIGINT UNSIGNED NULL,
+    FOREIGN KEY (parent_category_id)
+        REFERENCES categories(category_id)
+        ON DELETE SET NULL
+);
+
+CREATE TABLE suppliers (
+    supplier_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    supplier_name VARCHAR(150) NOT NULL,
+    contact_name VARCHAR(120),
+    email VARCHAR(255),
+    phone VARCHAR(30),
+    country VARCHAR(100)
+);
+
+CREATE TABLE products (
+    product_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    category_id BIGINT UNSIGNED NOT NULL,
+    supplier_id BIGINT UNSIGNED NULL,
+    sku VARCHAR(50) NOT NULL UNIQUE,
+    product_name VARCHAR(180) NOT NULL,
+    description TEXT,
+    unit_price DECIMAL(10,2) NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (category_id) REFERENCES categories(category_id),
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(supplier_id)
+        ON DELETE SET NULL,
+    CHECK (unit_price >= 0)
+);
+
+-- 3. Warehouses and inventory
+CREATE TABLE warehouses (
+    warehouse_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    warehouse_name VARCHAR(120) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    country VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE inventory (
+    product_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    quantity_on_hand INT NOT NULL DEFAULT 0,
+    reorder_level INT NOT NULL DEFAULT 10,
+    PRIMARY KEY (product_id, warehouse_id),
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    FOREIGN KEY (warehouse_id) REFERENCES warehouses(warehouse_id),
+    CHECK (quantity_on_hand >= 0),
+    CHECK (reorder_level >= 0)
+);
+
+CREATE TABLE stock_movements (
+    movement_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    employee_id BIGINT UNSIGNED NULL,
+    movement_type VARCHAR(20) NOT NULL,
+    quantity_delta INT NOT NULL,
+    notes VARCHAR(255),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (product_id, warehouse_id)
+        REFERENCES inventory(product_id, warehouse_id),
+    FOREIGN KEY (employee_id) REFERENCES employees(employee_id)
+        ON DELETE SET NULL,
+    CHECK (movement_type IN ('PURCHASE', 'SALE', 'RETURN', 'ADJUSTMENT')),
+    CHECK (quantity_delta <> 0)
+);
+
+-- Prevent a movement from making inventory negative, then update the balance.
+DELIMITER //
+
+CREATE TRIGGER trg_stock_movement_before_insert
+BEFORE INSERT ON stock_movements
+FOR EACH ROW
+BEGIN
+    DECLARE current_quantity INT;
+
+    SELECT quantity_on_hand
+      INTO current_quantity
+      FROM inventory
+     WHERE product_id = NEW.product_id
+       AND warehouse_id = NEW.warehouse_id
+     FOR UPDATE;
+
+    IF current_quantity + NEW.quantity_delta < 0 THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Stock movement would make inventory negative';
+    END IF;
+END//
+
+CREATE TRIGGER trg_stock_movement_after_insert
+AFTER INSERT ON stock_movements
+FOR EACH ROW
+BEGIN
+    UPDATE inventory
+       SET quantity_on_hand = quantity_on_hand + NEW.quantity_delta
+     WHERE product_id = NEW.product_id
+       AND warehouse_id = NEW.warehouse_id;
+END//
+
+DELIMITER ;
+
+-- 4. Shopping carts
+CREATE TABLE shopping_carts (
+    cart_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    customer_id BIGINT UNSIGNED NOT NULL UNIQUE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+        ON DELETE CASCADE
+);
+
+CREATE TABLE cart_items (
+    cart_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    quantity INT NOT NULL,
+    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (cart_id, product_id),
+    FOREIGN KEY (cart_id) REFERENCES shopping_carts(cart_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    CHECK (quantity > 0)
+);
+
+-- 5. Orders and order details
+CREATE TABLE orders (
+    order_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    customer_id BIGINT UNSIGNED NOT NULL,
+    shipping_address_id BIGINT UNSIGNED NOT NULL,
+    order_status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    ordered_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    notes VARCHAR(500),
+    FOREIGN KEY (customer_id) REFERENCES customers(customer_id),
+    FOREIGN KEY (shipping_address_id)
+        REFERENCES customer_addresses(address_id),
+    CHECK (order_status IN (
+        'PENDING', 'CONFIRMED', 'PROCESSING',
+        'SHIPPED', 'DELIVERED', 'CANCELLED'
+    ))
+);
+
+CREATE TABLE order_items (
+    order_item_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    order_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    quantity INT NOT NULL,
+    unit_price DECIMAL(10,2) NOT NULL,
+    line_total DECIMAL(12,2)
+        GENERATED ALWAYS AS (quantity * unit_price) STORED,
+    FOREIGN KEY (order_id) REFERENCES orders(order_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    CHECK (quantity > 0),
+    CHECK (unit_price >= 0)
+);
+
+CREATE TABLE payments (
+    payment_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    order_id BIGINT UNSIGNED NOT NULL,
+    payment_method VARCHAR(30) NOT NULL,
+    amount DECIMAL(12,2) NOT NULL,
+    payment_status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    transaction_reference VARCHAR(120),
+    paid_at TIMESTAMP NULL,
+    FOREIGN KEY (order_id) REFERENCES orders(order_id),
+    CHECK (payment_method IN ('CARD', 'CASH', 'BANK_TRANSFER', 'WALLET')),
+    CHECK (payment_status IN ('PENDING', 'PAID', 'FAILED', 'REFUNDED')),
+    CHECK (amount >= 0)
+);
+
+CREATE TABLE shipments (
+    shipment_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    order_id BIGINT UNSIGNED NOT NULL UNIQUE,
+    warehouse_id BIGINT UNSIGNED NOT NULL,
+    carrier VARCHAR(100),
+    tracking_number VARCHAR(120),
+    shipment_status VARCHAR(20) NOT NULL DEFAULT 'PREPARING',
+    shipped_at TIMESTAMP NULL,
+    delivered_at TIMESTAMP NULL,
+    FOREIGN KEY (order_id) REFERENCES orders(order_id),
+    FOREIGN KEY (warehouse_id) REFERENCES warehouses(warehouse_id),
+    CHECK (shipment_status IN ('PREPARING', 'SHIPPED', 'DELIVERED', 'DELAYED'))
+);
+
+-- 6. Customer product reviews
+CREATE TABLE reviews (
+    review_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    customer_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    rating TINYINT UNSIGNED NOT NULL,
+    review_title VARCHAR(150),
+    review_text TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (customer_id, product_id),
+    FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    CHECK (rating BETWEEN 1 AND 5)
+);
+
+-- 7. Indexes for common searches
+CREATE INDEX idx_products_category ON products(category_id);
+CREATE INDEX idx_products_name ON products(product_name);
+CREATE INDEX idx_orders_customer_date ON orders(customer_id, ordered_at);
+CREATE INDEX idx_orders_status ON orders(order_status);
+CREATE INDEX idx_stock_movements_date ON stock_movements(created_at);
+
+-- 8. Reporting views
+CREATE VIEW v_order_summary AS
+SELECT
+    o.order_id,
+    o.customer_id,
+    CONCAT(c.first_name, ' ', c.last_name) AS customer_name,
+    o.order_status,
+    o.ordered_at,
+    COALESCE(SUM(oi.line_total), 0) AS order_total
+FROM orders o
+JOIN customers c ON c.customer_id = o.customer_id
+LEFT JOIN order_items oi ON oi.order_id = o.order_id
+GROUP BY
+    o.order_id, o.customer_id, c.first_name, c.last_name,
+    o.order_status, o.ordered_at;
+
+CREATE VIEW v_product_sales AS
+SELECT
+    p.product_id,
+    p.sku,
+    p.product_name,
+    COALESCE(SUM(oi.quantity), 0) AS units_sold,
+    COALESCE(SUM(oi.line_total), 0) AS sales_total
+FROM products p
+LEFT JOIN order_items oi ON oi.product_id = p.product_id
+GROUP BY p.product_id, p.sku, p.product_name;
+
+CREATE VIEW v_low_stock AS
+SELECT
+    p.sku,
+    p.product_name,
+    w.warehouse_name,
+    i.quantity_on_hand,
+    i.reorder_level
+FROM inventory i
+JOIN products p ON p.product_id = i.product_id
+JOIN warehouses w ON w.warehouse_id = i.warehouse_id
+WHERE i.quantity_on_hand <= i.reorder_level;
+
+-- 9. Example data
+INSERT INTO customers (first_name, last_name, email, phone) VALUES
+('Ava', 'Patel', 'ava@example.com', '555-0101'),
+('Noah', 'Kim', 'noah@example.com', '555-0102');
+
+INSERT INTO customer_addresses
+(customer_id, address_type, street, city, state_region, postal_code, country, is_default)
+VALUES
+(1, 'SHIPPING', '12 Oak Street', 'Springfield', 'CA', '90001', 'USA', TRUE),
+(2, 'SHIPPING', '84 Pine Avenue', 'Riverton', 'NY', '10001', 'USA', TRUE);
+
+INSERT INTO employees (first_name, last_name, email, job_title, hired_at) VALUES
+('Mia', 'Lopez', 'mia.staff@example.com', 'Warehouse Manager', '2024-01-15');
+
+INSERT INTO categories (category_name) VALUES
+('Electronics'),
+('Books');
+
+INSERT INTO suppliers (supplier_name, contact_name, email, country) VALUES
+('Northstar Supply', 'Jordan Lee', 'sales@northstar.example', 'USA');
+
+INSERT INTO products (category_id, supplier_id, sku, product_name, description, unit_price) VALUES
+(1, 1, 'EL-1001', 'Wireless Headphones', 'Over-ear Bluetooth headphones', 79.99),
+(1, 1, 'EL-1002', 'USB-C Charger', 'Fast charging wall adapter', 24.50),
+(2, 1, 'BK-2001', 'SQL Fundamentals', 'A beginner guide to relational databases', 34.00);
+
+INSERT INTO warehouses (warehouse_name, city, country) VALUES
+('West Coast Warehouse', 'Los Angeles', 'USA');
+
+INSERT INTO inventory (product_id, warehouse_id, quantity_on_hand, reorder_level) VALUES
+(1, 1, 0, 5),
+(2, 1, 0, 10),
+(3, 1, 0, 8);
+
+-- Positive movements add stock; negative movements remove it.
+INSERT INTO stock_movements
+(product_id, warehouse_id, employee_id, movement_type, quantity_delta, notes)
+VALUES
+(1, 1, 1, 'PURCHASE', 40, 'Initial stock'),
+(2, 1, 1, 'PURCHASE', 60, 'Initial stock'),
+(3, 1, 1, 'PURCHASE', 25, 'Initial stock');
+
+INSERT INTO shopping_carts (customer_id) VALUES (1), (2);
+
+INSERT INTO cart_items (cart_id, product_id, quantity) VALUES
+(1, 1, 1),
+(1, 3, 2),
+(2, 2, 1);
+
+INSERT INTO orders (customer_id, shipping_address_id, order_status, notes) VALUES
+(1, 1, 'CONFIRMED', 'Please leave at the door'),
+(2, 2, 'PENDING', NULL);
+
+INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES
+(1, 1, 1, 79.99),
+(1, 3, 2, 34.00),
+(2, 2, 1, 24.50);
+
+INSERT INTO payments
+(order_id, payment_method, amount, payment_status, transaction_reference, paid_at)
+VALUES
+(1, 'CARD', 147.99, 'PAID', 'TXN-10001', CURRENT_TIMESTAMP),
+(2, 'WALLET', 24.50, 'PENDING', NULL, NULL);
+
+INSERT INTO shipments
+(order_id, warehouse_id, carrier, tracking_number, shipment_status)
+VALUES
+(1, 1, 'Parcel Express', 'TRACK-90001', 'PREPARING');
+
+INSERT INTO reviews (customer_id, product_id, rating, review_title, review_text) VALUES
+(1, 1, 5, 'Great sound', 'Comfortable headphones with clear audio.');
